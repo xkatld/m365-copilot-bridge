@@ -43,6 +43,7 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	r2.Body = io.NopCloser(bytes.NewReader(b))
 	r2.ContentLength = int64(len(b))
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	irw := &pipeResponseWriter{h: make(http.Header), w: pw}
 	go func() { s.openaiChat(irw, r2); _ = pw.Close() }()
 
@@ -71,20 +72,32 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 	calls := map[int]*tcState{}
 	scanner := bufio.NewScanner(pr)
 	scanner.Buffer(make([]byte, 4096), 2<<20)
+	finished, done := false, false
+	failed := func() {
+		emit("response.failed", map[string]any{"type": "response.failed", "response": map[string]any{"id": id, "object": "response", "status": "failed", "error": map[string]any{"code": "server_error", "message": "上游响应未完整结束"}}})
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") || line == "data: [DONE]" {
+		if line == "data: [DONE]" {
+			done = true
+			continue
+		}
+		if !strings.HasPrefix(line, "data: ") {
 			continue
 		}
 		var chunk map[string]any
-		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil {
-			continue
+		if json.Unmarshal([]byte(strings.TrimPrefix(line, "data: ")), &chunk) != nil || chunk["error"] != nil {
+			failed()
+			return
 		}
 		choices, _ := chunk["choices"].([]any)
 		if len(choices) == 0 {
 			continue
 		}
 		choice, _ := choices[0].(map[string]any)
+		if reason, ok := choice["finish_reason"].(string); ok {
+			finished = reason == "stop" || reason == "tool_calls"
+		}
 		delta, _ := choice["delta"].(map[string]any)
 		if content, ok := delta["content"].(string); ok && content != "" {
 			text.WriteString(content)
@@ -117,6 +130,10 @@ func (s *Server) streamResponsesAdapter(w http.ResponseWriter, r *http.Request, 
 				}
 			}
 		}
+	}
+	if scanner.Err() != nil || !finished || !done {
+		failed()
+		return
 	}
 	if len(calls) == 0 && strings.TrimSpace(text.String()) == "" {
 		// The upstream connection can close normally without producing a

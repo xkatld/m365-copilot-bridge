@@ -61,6 +61,8 @@ type StreamEvent struct {
 type StreamHandler func(StreamEvent) error
 
 type Result struct {
+	FinishReason   string
+	Usage          *TokenUsage
 	FullText       string
 	Text           string
 	ConversationID string
@@ -204,6 +206,8 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		return Result{}, fmt.Errorf("ws dial: %w", err)
 	}
 	defer conn.Close()
+	stop_read := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop_read()
 
 	_ = conn.SetReadDeadline(time.Now().Add(45 * time.Second))
 	_ = conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
@@ -220,33 +224,17 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		return Result{}, fmt.Errorf("chat send: %w", err)
 	}
 
-	var deltas []string
-	var streamed strings.Builder
-	emitDelta := func(d string) error {
-		if d == "" {
-			return nil
-		}
-		streamed.WriteString(d)
-		deltas = append(deltas, d)
-		if onDelta != nil {
-			return onDelta(d)
-		}
-		return nil
-	}
-	emitSnapshot := func(snapshot string) error {
-		if snapshot == "" {
-			return nil
-		}
-		cur := streamed.String()
-		if cur != "" && strings.HasPrefix(snapshot, cur) {
-			return emitDelta(strings.TrimPrefix(snapshot, cur))
-		}
-		if i := strings.Index(snapshot, cur); i >= 0 {
-			return emitDelta(snapshot[i+len(cur):])
-		}
-		return emitDelta(snapshot)
-	}
-	var final string
+	return read_reply(ctx, conn, req, requestID, warmHit, onDelta, onEvent)
+}
+
+type ReplyReader interface {
+	SetReadDeadline(time.Time) error
+	ReadMessage() (int, []byte, error)
+	WriteMessage(int, []byte) error
+}
+
+func read_reply(ctx context.Context, conn ReplyReader, req Request, requestID string, warmHit bool, onDelta func(string) error, onEvent StreamHandler) (Result, error) {
+	text_stream := StreamText{send: onDelta}
 	var throttling any
 	var rawResult string
 	var events []json.RawMessage
@@ -268,6 +256,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 		_ = conn.SetReadDeadline(time.Now().Add(90 * time.Second))
 		_, msg, err := conn.ReadMessage()
 		if err != nil {
+			if ctx.Err() != nil {
+				return Result{}, ctx.Err()
+			}
 			// Never convert a timeout or dropped WebSocket into a successful
 			// partial response. A response is complete only after SignalR type 3.
 			return Result{}, fmt.Errorf("ws read before completion: %w", err)
@@ -281,6 +272,9 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 			events = append(events, json.RawMessage(append([]byte(nil), part...)))
 			var obj map[string]any
 			if err := json.Unmarshal([]byte(part), &obj); err != nil {
+				return Result{}, fmt.Errorf("上游响应帧损坏")
+			}
+			if invocation, ok := obj["invocationId"].(string); ok && invocation != "" && invocation != "0" {
 				continue
 			}
 			t, _ := obj["type"].(float64)
@@ -325,11 +319,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 							toolFrame = true
 						}
 					}
-					if w, ok := arg["writeAtCursor"].(string); ok && w != "" && !toolFrame {
-						deltas = append(deltas, w)
-						if err := emitSnapshot(w); err != nil {
-							return Result{}, err
-						}
+					cursor, _ := arg["writeAtCursor"].(string)
+					if toolFrame {
+						cursor = ""
+					}
+					if err := text_stream.update(cursor, msgs); err != nil {
+						return Result{}, err
 					}
 					if thr, ok := arg["throttling"]; ok {
 						throttling = thr
@@ -371,17 +366,12 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 										continue
 									}
 									seen[r] = true
-									_ = onEvent(StreamEvent{Kind: "reasoning", Text: r})
+									if err := onEvent(StreamEvent{Kind: "reasoning", Text: r}); err != nil {
+										return Result{}, err
+									}
 								}
 							}
-							if author == "bot" && mt == "" && text != "" && !hidden {
-								// ChatHub often sends the first visible text as a full snapshot,
-								// followed by cursor deltas. Emit only the unseen suffix.
-								deltas = append(deltas, text)
-								if err := emitSnapshot(text); err != nil {
-									return Result{}, err
-								}
-							}
+
 						}
 					}
 				}
@@ -390,45 +380,30 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 
 			if int(t) == 2 {
 				item, _ := obj["item"].(map[string]any)
-				if item != nil {
-					if thr, ok := item["throttling"]; ok {
-						throttling = thr
-					}
-					if res, ok := item["result"].(map[string]any); ok {
-						rawResult, _ = res["value"].(string)
-						if msg, ok := res["message"].(string); ok {
-							final = msg
-						}
-					}
+				if err := text_stream.metadata(obj); err != nil {
+					return Result{}, err
 				}
-				// completion frame often follows; keep reading a bit but we already have content
+				if err := text_stream.result(item); err != nil {
+					return Result{}, err
+				}
+				if thr, ok := item["throttling"]; ok {
+					throttling = thr
+				}
+				if res, ok := item["result"].(map[string]any); ok {
+					rawResult, _ = res["value"].(string)
+				}
 				continue
 			}
-
 			if int(t) == 3 {
-				if errObj, ok := obj["error"].(map[string]any); ok {
-					return Result{}, fmt.Errorf("chathub completion error: %v", errObj)
+				if err := ctx.Err(); err != nil {
+					return Result{}, err
 				}
-				// end of stream
-				text := final
-				if text == "" {
-					text = strings.Join(deltas, "")
+				text, err := text_stream.complete(obj)
+				if err != nil {
+					return Result{}, err
 				}
 				return Result{
-					Text: text,
-					FullText: func() string {
-
-						f := streamed.String()
-
-						if len(text) > len(f) {
-
-							f = text
-
-						}
-
-						return f
-
-					}(),
+					Text: text, FullText: text, FinishReason: text_stream.reason, Usage: text_stream.usage,
 					ConversationID: req.ConversationID,
 					SessionID:      req.SessionID,
 					RequestID:      requestID,
@@ -446,7 +421,7 @@ func (c *Client) chatWithHandlers(ctx context.Context, acc Account, req Request,
 	// Reaching the overall deadline without a SignalR completion frame is
 	// an incomplete upstream response. Do not return accumulated deltas as if
 	// they were a successful, finished answer.
-	return Result{}, fmt.Errorf("chathub response deadline exceeded before completion")
+	return Result{}, context.DeadlineExceeded
 }
 
 // extractFrames splits a SignalR byte stream on the record separator (rs, 0x1e)

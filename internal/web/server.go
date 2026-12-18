@@ -1003,6 +1003,9 @@ type oaiMsg struct {
 }
 
 type oaiReq struct {
+	StreamOptions *struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options,omitempty"`
 	Model    string   `json:"model"`
 	Messages []oaiMsg `json:"messages"`
 	Stream   bool     `json:"stream"`
@@ -1066,6 +1069,7 @@ func sseRaw(ctx context.Context, w http.ResponseWriter, f http.Flusher, payload 
 		return err
 	}
 	rc := http.NewResponseController(w)
+	defer rc.SetWriteDeadline(time.Time{})
 	_ = rc.SetWriteDeadline(time.Now().Add(30 * time.Second))
 	if _, err := fmt.Fprint(w, payload); err != nil {
 		return err
@@ -1074,33 +1078,6 @@ func sseRaw(ctx context.Context, w http.ResponseWriter, f http.Flusher, payload 
 		f.Flush()
 	}
 	return nil
-}
-
-// sseFinishChunk emits the terminal OpenAI streaming chunk. Clients (including the
-// Vercel AI SDK used by most desktop chat apps) treat a stream that reaches [DONE]
-// without ever seeing a non-null finish_reason as a truncated response and raise
-// "Response stream ended without a finish reason".
-func sseFinishChunk(ctx context.Context, w http.ResponseWriter, f http.Flusher, id, model, reason string) error {
-	chunk := map[string]any{
-		"id":      id,
-		"object":  "chat.completion.chunk",
-		"created": time.Now().Unix(),
-		"model":   model,
-		"choices": []map[string]any{{
-			"index":         0,
-			"delta":         map[string]any{},
-			"finish_reason": reason,
-		}},
-	}
-	return sseRaw(ctx, w, f, "data: "+mustJSON(chunk)+"\n\n")
-}
-
-// sseErrorChunk surfaces an upstream failure to the client instead of closing the
-// stream silently, which is indistinguishable from a clean but empty completion.
-func sseErrorChunk(ctx context.Context, w http.ResponseWriter, f http.Flusher, err error) error {
-	return sseRaw(ctx, w, f, "data: "+mustJSON(map[string]any{
-		"error": map[string]any{"message": err.Error(), "type": "upstream_error"},
-	})+"\n\n")
 }
 
 func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
@@ -1225,14 +1202,38 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.settings.get().ChatTimeoutSeconds)*time.Second)
 	defer cancel()
 	account := chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID, Proxy: acc.Proxy}
-	// The stream is opened by the actual response path below. Do not emit a
-	// tool preamble here: a request may contain tools in its schema while still
-	// being an ordinary text question.
-	streamPrimed := false
-	// Streaming requests must not wait for the synchronous tool router. This
-	// path forwards ordinary upstream text deltas immediately; tool routing for
-	// non-streaming requests remains below until the event-level tool protocol
-	// is available end-to-end.
+	model := firstNonEmpty(body.Model, "m365-copilot")
+	id := "chatcmpl-" + uuid.NewString()
+	include_usage := body.StreamOptions != nil && body.StreamOptions.IncludeUsage
+	record := func(res chathub.Result, output string, calls []detectedToolCall) ChatUsage {
+		usage := chat_usage(body, res, output, calls)
+		inTok, outTok = usage.Tokens.Prompt, usage.Tokens.Completion
+		warm = res.WarmHit
+		s.addTokens(acc.ID, inTok, outTok)
+		if extra, ok := r.Context().Value(debugExtraKey).(*debugExtra); ok {
+			in, out, hit := int(inTok), int(outTok), warm || reuseHit
+			extra.InputTokens, extra.OutputTokens, extra.CacheHit = &in, &out, &hit
+			switch {
+			case warm:
+				extra.CacheSource = "warm_tls_pool"
+			case reuseHit:
+				extra.CacheSource = "content_reuse"
+			default:
+				extra.CacheSource = "none"
+			}
+		}
+		return usage
+	}
+	reply_tools := func(calls []detectedToolCall, res chathub.Result) {
+		usage := record(res, toolPlanSummary(calls), calls)
+		if err := writeToolResponse(w, id, model, body.Stream, calls, res, ToolReply{ctx: r.Context(), usage: usage, include_usage: include_usage}); err != nil {
+			chatStatus = http.StatusBadGateway
+		}
+	}
+	fail := func(stream *ChatStream, err error) {
+		s.markAccountResult(acc.ID, err)
+		chatStatus = chat_error(w, stream, err)
+	}
 	if body.Stream && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		// Preserve the existing validated tool router for streaming tool turns.
 		// Only fall through to text streaming when the router explicitly selects
@@ -1241,8 +1242,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 		routePrompt := modelToolRouterPrompt(prompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
 		routeRes, routeErr := s.chat.Chat(ctx, account, chathub.Request{Text: routePrompt, Tone: tone})
 		if routeErr != nil {
-			chatStatus = http.StatusBadGateway
-			http.Error(w, "tool router: "+routeErr.Error(), http.StatusBadGateway)
+			fail(nil, routeErr)
 			return
 		}
 		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
@@ -1261,85 +1261,17 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 			if body.SessionKey != "" {
 				s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: routeRes.ConversationID, SessionID: routeRes.SessionID, Title: prompt})
 			}
-			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), true, calls, routeRes)
+			reply_tools(calls, routeRes)
 			return
 		}
-	}
-	if body.Stream {
-		answerPrompt := prompt + "\n" + ledger.RouterContext() + "\nFINAL ANSWER RULE: Answer the user directly. If a tool is explicitly required, emit its structured call; otherwise return ordinary text."
-		answerReq := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, Tools: body.Tools, ToolChoice: body.ToolChoice}
-		id := "chatcmpl-" + uuid.NewString()
-		model := firstNonEmpty(body.Model, "m365-copilot")
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			return
-		}
-		if err := sseRaw(r.Context(), w, flusher, ": connected\n\n"); err != nil {
-			return
-		}
-		first := true
-		var streamedTools []detectedToolCall
-		res2, err := s.chat.ChatWithEvents(ctx, account, answerReq, func(ev chathub.StreamEvent) error {
-			if ev.Kind == "reasoning" && ev.Text != "" {
-				delta := map[string]any{"reasoning_content": ev.Text}
-				if first {
-					delta["role"] = "assistant"
-					first = false
-				}
-				chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-				if err := sseRaw(r.Context(), w, flusher, "data: "+mustJSON(chunk)+"\n\n"); err != nil {
-					return err
-				}
-				return nil
-			}
-			if ev.Kind == "tool" && ev.ToolName != "" && len(ev.Arguments) > 0 {
-				streamedTools = append(streamedTools, detectedToolCall{ID: "call_" + uuid.NewString(), Name: ev.ToolName, Arguments: ev.Arguments})
-				return nil
-			}
-			if ev.Kind != "text" || ev.Text == "" {
-				return nil
-			}
-			delta := map[string]any{"content": ev.Text}
-			if first {
-				delta["role"] = "assistant"
-				first = false
-			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}}
-			if err := sseRaw(r.Context(), w, flusher, "data: "+mustJSON(chunk)+"\n\n"); err != nil {
-				return err
-			}
-			return nil
-		})
-		if err == nil {
-			for i, tc := range streamedTools {
-				chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"tool_calls": []any{map[string]any{"index": i, "id": tc.ID, "type": "function", "function": map[string]any{"name": tc.Name, "arguments": string(tc.Arguments)}}}}, "finish_reason": nil}}}
-				if err := sseRaw(r.Context(), w, flusher, "data: "+mustJSON(chunk)+"\n\n"); err != nil {
-					return
-				}
-			}
-			finishReason := "stop"
-			if len(streamedTools) > 0 {
-				finishReason = "tool_calls"
-			}
-			if err := sseFinishChunk(r.Context(), w, flusher, id, model, finishReason); err != nil {
-				return
-			}
-			if err := sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n"); err != nil {
-				return
-			}
-			in, out := estimateChatUsage(firstNonEmpty(body.Model, "m365-copilot"), body.Messages, body.Tools, res2.FullText)
-			s.addTokens(acc.ID, in, out)
-		}
-		return
 	}
 	// Ask the upstream model to select and validate the next tool. The gateway
 	// remains tool-agnostic; it only validates and serializes the decision.
-	if len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
+	if !body.Stream && len(toolMaps) > 0 && fmt.Sprint(body.ToolChoice) != "none" {
 		routePrompt := modelToolRouterPrompt(prompt+"\n"+ledger.RouterContext(), toolMaps, body.ToolChoice)
 		routeRes, routeErr := s.chat.Chat(ctx, account, chathub.Request{Text: routePrompt, Tone: tone})
 		if routeErr != nil {
-			chatStatus = http.StatusBadGateway
-			http.Error(w, "tool router: "+routeErr.Error(), http.StatusBadGateway)
+			fail(nil, routeErr)
 			return
 		}
 		calls, parsed := parseModelToolDecision(routeRes.Text, toolMaps, body.ToolChoice)
@@ -1361,7 +1293,7 @@ func (s *Server) openaiChat(w http.ResponseWriter, r *http.Request) {
 				calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
 			}
 			calls = limitToolCalls(calls, configuredToolCallLimit(s.settings))
-			_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, calls, routeRes, streamPrimed)
+			reply_tools(calls, routeRes)
 			return
 		}
 		if fmt.Sprint(body.ToolChoice) == "required" {
@@ -1378,7 +1310,7 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 						calls[i].ID = scopedCallID(calls[i].Name, string(calls[i].Arguments), i, scope)
 					}
 					calls = limitToolCalls(calls, configuredToolCallLimit(s.settings))
-					_ = writeToolResponse(w, "chatcmpl-"+uuid.NewString(), firstNonEmpty(body.Model, "m365-copilot"), body.Stream, calls, retryRes, streamPrimed)
+					reply_tools(calls, retryRes)
 					return
 				}
 			}
@@ -1390,189 +1322,92 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 	answerPrompt := prompt + "\n" + ledger.RouterContext() + "\nFINAL ANSWER RULE: Report only actions supported by completed tool results. If the goal is not fully verified, state exactly what remains unconfirmed."
 	answerReq := chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments}
 	var res chathub.Result
-	streamed := false
+	var stream *ChatStream
+	var calls []detectedToolCall
 	if body.Stream {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.Header().Set("X-Accel-Buffering", "no")
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "stream unsupported", http.StatusInternalServerError)
+		answerPrompt = prompt + "\n" + ledger.RouterContext() + "\nFINAL ANSWER RULE: Answer the user directly. If a tool is explicitly required, emit its structured call; otherwise return ordinary text."
+		answerReq = chathub.Request{Text: answerPrompt, Tone: tone, ConversationID: body.ConversationID, SessionID: body.SessionID, Attachments: body.Attachments, Tools: body.Tools, ToolChoice: body.ToolChoice}
+
+		stream, err = start_chat_stream(r.Context(), w, id, model, include_usage)
+		if err != nil {
+			chatStatus = http.StatusInternalServerError
 			return
 		}
-		id := "chatcmpl-" + uuid.NewString()
-		model := firstNonEmpty(body.Model, "m365-copilot")
-		firstDelta := true
-		// Forward upstream text deltas as OpenAI content chunks and internal
-		// reasoning frames as reasoning_content chunks. ChatWithEvents exposes
-		// both kinds, replacing the previous hardcoded placeholder reasoning.
-		handle := func(ev chathub.StreamEvent) error {
-			var delta map[string]any
+		res, err = s.chat.ChatWithEvents(ctx, account, answerReq, func(ev chathub.StreamEvent) error {
 			switch ev.Kind {
-			case "reasoning":
+			case "tool":
+				if ev.ToolName != "" && len(ev.Arguments) > 0 {
+					calls = append(calls, detectedToolCall{ID: "call_" + uuid.NewString(), Name: ev.ToolName, Arguments: ev.Arguments})
+				}
+			case "text", "reasoning":
 				if ev.Text == "" {
 					return nil
 				}
-				delta = map[string]any{"reasoning_content": ev.Text}
-			case "text":
-				if ev.Text == "" {
-					return nil
+				key := "content"
+				if ev.Kind == "reasoning" {
+					key = "reasoning_content"
 				}
-				delta = map[string]any{"content": ev.Text}
-			default:
-				return nil
+				return stream.delta(map[string]any{key: ev.Text}, nil)
 			}
-			if firstDelta {
-				delta["role"] = "assistant"
-				firstDelta = false
-			}
-			chunk := map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []map[string]any{{"index": 0, "delta": delta}}}
-			if err := sseRaw(r.Context(), w, flusher, "data: "+mustJSON(chunk)+"\n\n"); err != nil {
-				return err
-			}
-			streamed = true
 			return nil
-		}
-		// Commit headers immediately; the first upstream delta is then forwarded
-		// without waiting for the full ChatHub completion frame.
-		if err := sseRaw(r.Context(), w, flusher, ": connected\n\n"); err != nil {
-			return
-		}
-		res, err = s.chat.ChatWithEvents(ctx, account, answerReq, handle)
-		if err == nil {
-			if err := sseFinishChunk(r.Context(), w, flusher, id, model, "stop"); err != nil {
-				return
-			}
-			if err := sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n"); err != nil {
-				return
-			}
-		}
+		})
 	} else {
 		res, err = s.chat.Chat(ctx, account, answerReq)
-	}
-	if err != nil {
-		s.markAccountResult(acc.ID, err)
-		chatStatus = http.StatusBadGateway
-		if streamed {
-			// Report the upstream failure instead of closing the stream silently.
-			if f, ok := w.(http.Flusher); ok {
-				_ = sseErrorChunk(r.Context(), w, f, err)
-			}
-			return
-		}
-		// non-streaming auto-selected chats fail over to the next healthy account once
-		if !body.Stream && body.AccountID == "" && (IsRateLimited(err) || IsAuthFailure(err)) {
-			if next, nerr := s.nextHealthyAccount(acc.ID); nerr == nil {
+		if err != nil && body.AccountID == "" && (IsRateLimited(err) || IsAuthFailure(err)) {
+			s.markAccountResult(acc.ID, err)
+			if next, next_err := s.nextHealthyAccount(acc.ID); next_err == nil {
 				acc = next
 				account = chathub.Account{AccessToken: acc.AccessToken, OID: acc.OID, TID: acc.TID, Proxy: acc.Proxy}
-				var rerr error
-				res, rerr = s.chat.Chat(ctx, account, chathub.Request{
-					Text:           answerPrompt,
-					Tone:           tone,
-					ConversationID: body.ConversationID,
-					SessionID:      body.SessionID,
-					Attachments:    body.Attachments,
-				})
-				if rerr == nil {
-					s.markAccountResult(acc.ID, nil)
-					err = nil
-				} else {
-					err = rerr
-				}
+				res, err = s.chat.Chat(ctx, account, answerReq)
 			}
 		}
-		if err != nil {
-			chatStatus = http.StatusBadGateway
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
+	}
+	if err != nil {
+		fail(stream, err)
+		return
+	}
+	if !body.Stream {
+		calls = fencedToolCalls(res.Text, toolMaps, body.ToolChoice)
+		if len(calls) == 0 {
+			calls = nativeToolCalls(res.Events, body.Tools)
 		}
+	}
+	calls = limitToolCalls(calls, configuredToolCallLimit(s.settings))
+	reason, err := chat_reason(res, calls)
+	if err != nil {
+		fail(stream, err)
+		return
 	}
 	s.markAccountResult(acc.ID, nil)
-	in, out := estimateChatUsage(firstNonEmpty(body.Model, "m365-copilot"), body.Messages, body.Tools, res.FullText)
-	s.addTokens(acc.ID, in, out)
-	warm = res.WarmHit
-	inTok, outTok = in, out
-	if e, ok := r.Context().Value(debugExtraKey).(*debugExtra); ok {
-		i := int(inTok)
-		o := int(outTok)
-		e.InputTokens = &i
-		e.OutputTokens = &o
-		hit := warm || reuseHit
-		e.CacheHit = &hit
-		switch {
-		case warm:
-			e.CacheSource = "warm_tls_pool"
-		case reuseHit:
-			e.CacheSource = "content_reuse"
-		default:
-			e.CacheSource = "none"
-		}
-	}
-	if res.Throttling != nil {
-		s.healthPool().MarkRateLimited(acc.ID, time.Time{})
-	}
 	if body.SessionKey != "" {
 		s.sessions.upsert(conversation{ID: body.SessionKey, AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt, ContentKey: body.ContentKey})
 	} else if body.ContentKey != "" {
 		s.sessions.upsert(conversation{AccountID: acc.ID, ConversationID: res.ConversationID, SessionID: res.SessionID, Title: prompt, ContentKey: body.ContentKey})
 	}
+
+	if reason != "tool_calls" {
+		calls = nil
+	}
 	if body.Stream {
+		if err := stream.tools(calls); err != nil {
+			chatStatus = http.StatusBadGateway
+			return
+		}
+		usage := record(res, res.Text, calls)
+		if err := stream.finish(reason, usage); err != nil {
+			chatStatus = http.StatusBadGateway
+		}
 		return
 	}
-	model := body.Model
-	if model == "" {
-		model = "m365-copilot"
-	}
-	id := "chatcmpl-" + uuid.NewString()
-	if calls := fencedToolCalls(res.Text, toolMaps, body.ToolChoice); len(calls) > 0 {
-		calls = limitToolCalls(calls, configuredToolCallLimit(s.settings))
-		_ = writeToolResponse(w, id, model, body.Stream, calls, res)
+	if len(calls) > 0 {
+		reply_tools(calls, res)
 		return
 	}
-	if calls := nativeToolCalls(res.Events, body.Tools); len(calls) > 0 {
-		calls = limitToolCalls(calls, configuredToolCallLimit(s.settings))
-		_ = writeToolResponse(w, id, model, body.Stream, calls, res)
-		return
-	}
-	if !completionEvidenceAllows(res.Text, ledger) {
+	if reason == "stop" && !completionEvidenceAllows(res.Text, ledger) {
 		res.Text = "I cannot confirm completion because no matching tool results were returned. No external action has been verified."
 	}
+	usage := record(res, res.Text, nil)
 	created := time.Now().Unix()
-
-	if body.Stream {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "stream unsupported", http.StatusInternalServerError)
-			return
-		}
-		// one-shot "stream" — emit full content then done
-		chunk := map[string]any{
-			"id":      id,
-			"object":  "chat.completion.chunk",
-			"created": created,
-			"model":   model,
-			"choices": []map[string]any{{
-				"index": 0,
-				"delta": map[string]any{"role": "assistant", "content": res.Text},
-			}},
-		}
-		b, _ := json.Marshal(chunk)
-		if err := sseRaw(r.Context(), w, flusher, "data: "+string(b)+"\n\n"); err != nil {
-			return
-		}
-		if err := sseFinishChunk(r.Context(), w, flusher, id, model, "stop"); err != nil {
-			return
-		}
-		if err := sseRaw(r.Context(), w, flusher, "data: [DONE]\n\n"); err != nil {
-			return
-		}
-		return
-	}
-
 	content := any(res.Text)
 	if len(res.Images) > 0 {
 		parts := []any{map[string]any{"type": "text", "text": res.Text}}
@@ -1592,9 +1427,10 @@ APPLICATION_REQUEST_AND_EVIDENCE:
 				"role":    "assistant",
 				"content": content,
 			},
-			"finish_reason": "stop",
+			"finish_reason": reason,
 		}},
-		"m365": compatM365Metadata(res),
+		"usage": usage.Tokens,
+		"m365":  usage.metadata(res),
 	})
 }
 

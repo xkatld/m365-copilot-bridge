@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"m365-native/internal/chathub"
@@ -73,34 +74,34 @@ func toolPlanSummaryFromMaps(calls []any) string {
 	return toolPlanSummary(converted)
 }
 
-func writeToolResponse(w http.ResponseWriter, id, model string, stream bool, calls []detectedToolCall, res chathub.Result, preambleSent ...bool) error {
-	toolCalls := toolCallMaps(calls)
+type ToolReply struct {
+	ctx           context.Context
+	usage         ChatUsage
+	include_usage bool
+}
+
+func writeToolResponse(w http.ResponseWriter, id, model string, stream bool, calls []detectedToolCall, res chathub.Result, options ...ToolReply) error {
 	summary := toolPlanSummary(calls)
-	msg := map[string]any{"role": "assistant", "content": summary, "reasoning_content": summary, "tool_calls": toolCalls}
-	if stream {
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		flusher, _ := w.(http.Flusher)
-		emit := func(v any) {
-			fmt.Fprintf(w, "data: %s\n\n", mustJSON(v))
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-		base := func(delta map[string]any, finish any) map[string]any {
-			return map[string]any{"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": finish}}}
-		}
-		if len(preambleSent) == 0 || !preambleSent[0] {
-			emit(base(map[string]any{"role": "assistant", "content": summary, "reasoning_content": summary}, nil))
-		}
-		for i, tc := range calls {
-			emit(base(map[string]any{"tool_calls": []any{map[string]any{"index": i, "id": tc.ID, "type": "function", "function": map[string]any{"name": tc.Name, "arguments": string(tc.Arguments)}}}}, nil))
-		}
-		emit(base(map[string]any{}, "tool_calls"))
-		fmt.Fprint(w, "data: [DONE]\n\n")
-		return nil
+	var reply ToolReply
+	if len(options) > 0 {
+		reply = options[0]
+	} else {
+		reply = ToolReply{ctx: context.Background(), usage: chat_usage(oaiReq{Model: model}, res, summary, calls)}
 	}
-	jsonOut(w, map[string]any{"id": id, "object": "chat.completion", "model": model, "choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": "tool_calls"}}, "m365": compatM365Metadata(res)})
+	if stream {
+		out, err := start_chat_stream(reply.ctx, w, id, model, reply.include_usage)
+		if err != nil {
+			return err
+		}
+		if err := out.delta(map[string]any{"content": summary, "reasoning_content": summary}, nil); err != nil {
+			return err
+		}
+		if err := out.tools(calls); err != nil {
+			return err
+		}
+		return out.finish("tool_calls", reply.usage)
+	}
+	msg := map[string]any{"role": "assistant", "content": summary, "reasoning_content": summary, "tool_calls": toolCallMaps(calls)}
+	jsonOut(w, map[string]any{"id": id, "object": "chat.completion", "created": time.Now().Unix(), "model": model, "choices": []any{map[string]any{"index": 0, "message": msg, "finish_reason": "tool_calls"}}, "usage": reply.usage.Tokens, "m365": reply.usage.metadata(res)})
 	return nil
 }

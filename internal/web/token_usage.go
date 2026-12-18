@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"fmt"
+	"m365-native/internal/chathub"
 	"strings"
 	"sync"
 	"unicode"
@@ -130,4 +131,30 @@ func toAnySlice(v any) []any {
 		}
 		return nil
 	}
+}
+
+type ChatUsage struct {
+	Tokens chathub.TokenUsage
+	Source string
+}
+
+func chat_usage(body oaiReq, res chathub.Result, output string, calls []detectedToolCall) ChatUsage {
+	if res.Usage != nil {
+		return ChatUsage{Tokens: *res.Usage, Source: "upstream"}
+	}
+	if len(calls) > 0 {
+		output += mustJSON(toolCallMaps(calls))
+	}
+	var tools any
+	if len(body.Tools) > 0 {
+		tools = body.Tools
+	}
+	prompt, completion := estimateChatUsage(firstNonEmpty(body.Model, "m365-copilot"), body.Messages, tools, output)
+	return ChatUsage{Tokens: chathub.TokenUsage{Prompt: prompt, Completion: completion, Total: prompt + completion}, Source: "estimated"}
+}
+
+func (u ChatUsage) metadata(res chathub.Result) map[string]any {
+	m := compatM365Metadata(res)
+	m["usage_source"] = u.Source
+	return m
 }
