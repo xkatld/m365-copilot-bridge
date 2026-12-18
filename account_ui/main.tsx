@@ -5,12 +5,13 @@ import { SidebarProvider } from '@/components/ui/sidebar'
 import { Navigation } from '@/features/users/navigation'
 import { Accounts } from '@/features/users/accounts'
 import { Keys } from '@/features/keys'
+import { Proxies } from '@/features/proxies'
 import { Logs } from '@/features/logs'
 import { Settings } from '@/features/settings'
 import { type Session, use_resource } from '@/lib/http'
 
 const PAGE_KEY = 'm365.currentPage'
-const PAGES = ['pool', 'add', 'keys', 'logs', 'settings']
+const PAGES = ['pool', 'add', 'proxies', 'keys', 'logs', 'settings']
 
 function Console() {
   const [page, set_page] = useState(() => {
@@ -30,6 +31,7 @@ function Console() {
     <Navigation active={page === 'add' ? 'pool' : page} navigate={navigate} health={status} />
     <main className='page'>
       {(page === 'pool' || page === 'add') && <Accounts add={page === 'add'} navigate={navigate} query={query} set_query={set_query} />}
+      {page === 'proxies' && <Proxies />}
       {page === 'keys' && <Keys />}
       {page === 'logs' && <Logs />}
       {page === 'settings' && <Settings />}

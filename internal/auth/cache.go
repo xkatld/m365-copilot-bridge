@@ -24,10 +24,13 @@ type AccountToken struct {
 	TID          string    `json:"tid,omitempty"`
 	ClientID     string    `json:"clientId,omitempty"`
 	Proxy        string    `json:"proxy,omitempty"`
+	ProxyAuto    bool      `json:"proxyAuto,omitempty"`
+	ProxyPending bool      `json:"proxyPending,omitempty"`
 }
 
 type Cache struct {
-	Accounts []AccountToken `json:"accounts"`
+	Accounts  []AccountToken `json:"accounts"`
+	ProxyPool *ProxyPool     `json:"proxyPool,omitempty"`
 }
 
 type Store struct {
@@ -86,6 +89,7 @@ func OpenStore(path string) (*Store, error) {
 			a.ID = a.OID
 		}
 	}
+	s.data.include_account_proxies()
 	return s, nil
 }
 
@@ -148,6 +152,8 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 		TID:          tok.TenantID,
 		ClientID:     ClientID(),
 	}
+	previous := s.data.Accounts
+	s.data.Accounts = append([]AccountToken(nil), previous...)
 	found := false
 	for i, existing := range s.data.Accounts {
 		if existing.ID == acc.ID || (acc.Email != "" && existing.Email == acc.Email) {
@@ -163,6 +169,8 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 			// OAuth 登录流程不带 proxy, 保留用户在 Web 界面手动设置的代理
 			if acc.Proxy == "" {
 				acc.Proxy = existing.Proxy
+				acc.ProxyAuto = existing.ProxyAuto
+				acc.ProxyPending = existing.ProxyPending
 			}
 			s.data.Accounts[i] = acc
 			found = true
@@ -170,34 +178,41 @@ func (s *Store) Upsert(tok TokenSet) (AccountToken, error) {
 		}
 	}
 	if !found {
+		if pool := s.data.ProxyPool; pool != nil && pool.Policy.Auto {
+			acc.ProxyPending = true
+			pool.allocate(&acc, pool.counts(s.data.Accounts))
+		}
 		s.data.Accounts = append(s.data.Accounts, acc)
 	}
-	return acc, s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.data.Accounts = previous
+		return AccountToken{}, err
+	}
+	return acc, nil
 }
 
 func (s *Store) Delete(id string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	next := s.data.Accounts[:0]
+	previous := s.data.Accounts
+	next := make([]AccountToken, 0, len(previous))
 	for _, a := range s.data.Accounts {
 		if a.ID != id {
 			next = append(next, a)
 		}
 	}
 	s.data.Accounts = next
-	return s.saveLocked()
+	if err := s.saveLocked(); err != nil {
+		s.data.Accounts = previous
+		return err
+	}
+	return nil
 }
 
-func (s *Store) SetProxy(id, proxy string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := range s.data.Accounts {
-		if s.data.Accounts[i].ID == id {
-			s.data.Accounts[i].Proxy = proxy
-			return s.saveLocked()
-		}
-	}
-	return os.ErrNotExist
+func (s *Store) SetProxy(id, raw string) error {
+	return s.change_pool(func(data *Cache) error {
+		return data.manual_proxy(id, raw)
+	})
 }
 
 func (s *Store) Get(id string) (AccountToken, bool) {
@@ -233,7 +248,8 @@ func (s *Store) EnsureValid(id string) (AccountToken, error) {
 		s.mu.Lock()
 		for i, a := range s.data.Accounts {
 			if a.ID == acc.ID {
-				s.data.Accounts[i] = acc
+				s.data.Accounts[i].Status = acc.Status
+				acc = s.data.Accounts[i]
 				_ = s.saveLocked()
 				break
 			}
@@ -277,7 +293,8 @@ func (s *Store) refreshInflight(acc AccountToken) (AccountToken, error) {
 		s.mu.Lock()
 		for i, a := range s.data.Accounts {
 			if a.ID == acc.ID {
-				s.data.Accounts[i] = acc
+				s.data.Accounts[i].Status = acc.Status
+				acc = s.data.Accounts[i]
 				_ = s.saveLocked()
 				break
 			}

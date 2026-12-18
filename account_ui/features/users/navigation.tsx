@@ -1,5 +1,5 @@
 import { Brand } from '@/components/common'
-import { KeyRound, Logs, Settings, Users } from 'lucide-react'
+import { KeyRound, Logs, Network, Settings, Users } from 'lucide-react'
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel,
   SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar,
@@ -8,6 +8,7 @@ import {
 const GROUPS = [
   { title: '主菜单', items: [
     { page: 'pool', label: '账号池', icon: Users },
+    { page: 'proxies', label: '代理池', icon: Network },
     { page: 'keys', label: '访问配置', icon: KeyRound },
     { page: 'logs', label: '运行日志', icon: Logs },
   ] },

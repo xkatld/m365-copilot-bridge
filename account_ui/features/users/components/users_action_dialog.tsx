@@ -1,6 +1,7 @@
 import { api, post } from '@/lib/http'
 import { note } from '@/components/common'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import { check_node, manage, POOL_PATH, proxy_name, proxy_state, STATES, type Pool } from '@/lib/proxies'
 import { type User, result_text, test_proxy } from '@/lib/accounts'
 import { Button } from '@/components/ui/button'
 import {
@@ -29,6 +30,22 @@ export function UsersActionDialog({
   const isEdit = !!currentRow
   const [input, set_input] = useState(currentRow?.proxy || '')
   const [state, set_state] = useState('')
+  const [pool, set_pool] = useState<Pool>()
+  const [pool_error, set_pool_error] = useState('')
+  const [selection, set_selection] = useState('')
+  const bound = pool?.nodes.find(node => node.accounts.some(a => a.id === currentRow?.id))
+  const selected = selection || bound?.id || 'custom'
+  const from_pool = selected !== 'custom' && selected !== 'direct'
+  useEffect(() => {
+    if (!currentRow || !open) return
+    const controller = new AbortController()
+    api<Pool>(POOL_PATH, { signal: controller.signal }).then(data => {
+      if (!controller.signal.aborted) set_pool(data)
+    }).catch(error => {
+      if (!controller.signal.aborted) set_pool_error((error as Error).message)
+    })
+    return () => controller.abort()
+  }, [currentRow, open])
   const [pending, set_pending] = useState('')
   const [feedback, set_feedback] = useState({ text: '', error: false })
 
@@ -45,16 +62,24 @@ export function UsersActionDialog({
         return
       }
       if (action === 'test') {
-        const result = await test_proxy(input)
+        const result = from_pool ? await check_node(selected) : await test_proxy(selected === 'direct' ? '' : input)
         set_feedback({ text: result_text(result), error: !result.ok })
         return
       }
+      let message = isEdit ? '代理已保存' : '账号已添加'
       if (currentRow) {
-        await post('/api/accounts/proxy', { id: currentRow.id, proxy: input.trim() })
+        if (from_pool) {
+          await manage('bind', { id: selected, account: currentRow.id, previous: bound?.id || '' })
+        } else if (selected === 'direct' && bound) {
+          await manage('unbind', { id: bound.id, account: currentRow.id })
+        } else {
+          await post('/api/accounts/proxy', { id: currentRow.id, proxy: selected === 'direct' ? '' : input.trim() })
+        }
       } else {
-        await api(callback_path(input.trim(), state))
+        const response = await api<{ proxyPending?: boolean }>(callback_path(input.trim(), state))
+        if (response.proxyPending) message = '账号已添加，代理待分配'
       }
-      note(isEdit ? '代理已保存' : '账号已添加', 'success')
+      note(message, 'success')
       onOpenChange(false)
       saved()
     } catch (error) {
@@ -78,18 +103,34 @@ export function UsersActionDialog({
             {pending === 'start' ? '正在生成授权链接…' : state ? '重新打开微软授权' : '打开微软授权'}
           </Button>}
           <div className='space-y-2'>
-            <label htmlFor='account_input' className='font-medium'>{isEdit ? '代理地址' : '回调地址或授权码'}</label>
-            <Input id='account_input' value={input} autoComplete='off' disabled={!!pending}
-              placeholder={isEdit ? '留空使用直连' : '粘贴回调地址或 code=…&state=…'}
-              onChange={event => { set_input(event.target.value); set_feedback({ text: '', error: false }) }} />
+            {isEdit && <>
+              <label htmlFor='pool_selection' className='font-medium'>代理池</label>
+              <select id='pool_selection' value={selected} disabled={!!pending || (!pool && !pool_error)}
+                className='h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm'
+                onChange={e => { set_selection(e.target.value); set_feedback({ text: '', error: false }) }}>
+                <option value='custom'>自定义地址</option>
+                <option value='direct'>直连</option>
+                {pool?.nodes.map(node => <option key={node.id} value={node.id}
+                  disabled={node.id !== bound?.id && (!node.enabled || node.accounts.length >= pool.policy.capacity)}>
+                  {proxy_name(node)} · {STATES[proxy_state(node, pool.policy.threshold)]} · {node.accounts.length}/{pool.policy.capacity}
+                </option>)}
+              </select>
+              {pool_error && <p role='alert' className='text-sm text-destructive'>{pool_error}</p>}
+            </>}
+            {(!isEdit || selected === 'custom') && <>
+              <label htmlFor='account_input' className='block font-medium'>{isEdit ? '代理地址' : '回调地址或授权码'}</label>
+              <Input id='account_input' value={input} autoComplete='off' disabled={!!pending || (isEdit && !pool && !pool_error)}
+                placeholder={isEdit ? '留空使用直连' : '粘贴回调地址或 code=…&state=…'}
+                onChange={event => { set_input(event.target.value); set_feedback({ text: '', error: false }) }} />
+            </>}
             {feedback.text && <p role='status' className={`break-all text-sm ${feedback.error ? 'text-destructive' : 'text-emerald-700'}`}>{feedback.text}</p>}
           </div>
           <DialogFooter className='flex-row justify-end gap-2'>
-            {isEdit && <Button className='mr-auto' type='button' variant='outline' disabled={!!pending} onClick={() => perform('test')}>
+            {isEdit && <Button className='mr-auto' type='button' variant='outline' disabled={!!pending || (!pool && !pool_error)} onClick={() => perform('test')}>
               {pending === 'test' ? '测试中…' : '测试代理'}
             </Button>}
             <Button type='button' variant='ghost' disabled={!!pending} onClick={() => onOpenChange(false)}>取消</Button>
-            <Button disabled={!!pending}>{pending === 'submit' ? '提交中…' : isEdit ? '保存' : '添加账号'}</Button>
+            <Button disabled={!!pending || (isEdit && !pool && !pool_error)}>{pending === 'submit' ? '提交中…' : isEdit ? '保存' : '添加账号'}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

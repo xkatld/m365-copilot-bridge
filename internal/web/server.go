@@ -49,6 +49,7 @@ type Server struct {
 	accountPool        *accountHealth
 	accountPoolOnce    sync.Once
 	metrics            *telemetry
+	proxy_checks       proxyChecks
 }
 
 func New() (*Server, error) {
@@ -78,6 +79,7 @@ func New() (*Server, error) {
 	go s.statsSaver()
 	go s.apiKeys.saver() // P2: periodic flush, avoid per-request disk write under lock
 	s.metrics = &telemetry{}
+	go s.schedule_proxies()
 	return s, nil
 }
 
@@ -97,6 +99,7 @@ func (s *Server) Routes() http.Handler {
 	m.HandleFunc("/api/accounts/refresh", s.refreshAccount)
 	m.HandleFunc("/api/accounts/delete", s.deleteAccount)
 	m.HandleFunc("/api/accounts/proxy", s.updateAccountProxy)
+	m.HandleFunc("/api/admin/proxies", s.admin_proxies)
 	m.HandleFunc("/api/admin/test-proxy", s.testProxy)
 	m.HandleFunc("/api/admin/test-all-proxies", s.testAllProxies)
 	m.HandleFunc("/api/admin/reset-stats", s.resetStatsHandler)
@@ -602,21 +605,15 @@ func (s *Server) updateAccountProxy(w http.ResponseWriter, r *http.Request) {
 		ID    string `json:"id"`
 		Proxy string `json:"proxy"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID == "" {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16384)).Decode(&body); err != nil || body.ID == "" {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	body.Proxy = strings.TrimSpace(body.Proxy)
-	cfg, err := proxy.Parse(body.Proxy)
-	if err != nil {
-		http.Error(w, "代理格式错误: "+err.Error(), http.StatusBadRequest)
+	if err := s.tokens.SetProxy(body.ID, strings.TrimSpace(body.Proxy)); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if err := s.tokens.SetProxy(body.ID, cfg.Raw); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	jsonOut(w, map[string]any{"status": "ok", "proxy": cfg.Raw})
+	jsonOut(w, map[string]any{"status": "ok"})
 }
 
 func (s *Server) testProxy(w http.ResponseWriter, r *http.Request) {
@@ -631,40 +628,16 @@ func (s *Server) testProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
-	body.Proxy = strings.TrimSpace(body.Proxy)
-	cfg, err := proxy.Parse(body.Proxy)
+	cfg, err := proxy.Parse(strings.TrimSpace(body.Proxy))
 	if err != nil {
-		jsonOut(w, map[string]any{"ok": false, "error": "代理格式错误: " + err.Error()})
+		jsonOut(w, map[string]any{"ok": false, "error": "代理格式错误"})
 		return
 	}
 	if cfg.Type == proxy.KindDirect {
-		jsonOut(w, map[string]any{"ok": true, "direct": true, "note": "直连(未配置代理)"})
+		jsonOut(w, map[string]any{"ok": true, "direct": true})
 		return
 	}
-	client, err := cfg.HTTPClient()
-	if err != nil {
-		jsonOut(w, map[string]any{"ok": false, "error": "代理不可用: " + err.Error()})
-		return
-	}
-	start := time.Now()
-	req, _ := http.NewRequest(http.MethodGet, "https://api.ipify.org?format=json", nil)
-	resp, err := client.Do(req)
-	if err != nil {
-		jsonOut(w, map[string]any{"ok": false, "error": "连接失败: " + err.Error()})
-		return
-	}
-	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
-	var o struct {
-		IP string `json:"ip"`
-	}
-	_ = json.Unmarshal(b, &o)
-	jsonOut(w, map[string]any{
-		"ok":        resp.StatusCode == http.StatusOK,
-		"ip":        o.IP,
-		"status":    resp.StatusCode,
-		"latencyMs": time.Since(start).Milliseconds(),
-	})
+	jsonOut(w, s.check_proxy(r.Context(), "", cfg.Raw, false))
 }
 
 // testAllProxies iterates every account that has a proxy configured and
@@ -677,79 +650,24 @@ func (s *Server) testAllProxies(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	list := s.tokens.List()
 	type result struct {
-		AccountID   string `json:"accountId"`
-		Email       string `json:"email"`
-		DisplayName string `json:"displayName,omitempty"`
-		Proxy       string `json:"proxy"`
-		OK          bool   `json:"ok"`
-		IP          string `json:"ip,omitempty"`
-		Status      int    `json:"status,omitempty"`
-		LatencyMs   int64  `json:"latencyMs"`
-		Error       string `json:"error,omitempty"`
+		AccountID string `json:"accountId"`
+		ProxyProbe
 	}
-	results := make([]result, 0, len(list))
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, a := range list {
-		if strings.TrimSpace(a.Proxy) == "" {
-			continue
+	results := []result{}
+	pool := s.tokens.Proxies()
+	checks := make([]ProxyProbe, len(pool.Nodes))
+	parallel_probes(len(pool.Nodes), func(i int) {
+		node := pool.Nodes[i]
+		if len(node.Accounts) > 0 {
+			checks[i] = s.check_proxy(r.Context(), node.ID, "", false)
 		}
-		wg.Add(1)
-		go func(acc auth.AccountToken) {
-			defer wg.Done()
-			res := result{
-				AccountID:   acc.ID,
-				Email:       acc.Email,
-				DisplayName: acc.DisplayName,
-				Proxy:       strings.TrimSpace(acc.Proxy),
-			}
-			cfg, err := proxy.Parse(res.Proxy)
-			if err != nil {
-				res.Error = "代理格式错误: " + err.Error()
-				mu.Lock()
-				results = append(results, res)
-				mu.Unlock()
-				return
-			}
-			client, err := cfg.HTTPClient()
-			if err != nil {
-				res.Error = "代理不可用: " + err.Error()
-				mu.Lock()
-				results = append(results, res)
-				mu.Unlock()
-				return
-			}
-			start := time.Now()
-			req, _ := http.NewRequest(http.MethodGet, "https://api.ipify.org?format=json", nil)
-			resp, err := client.Do(req)
-			res.LatencyMs = time.Since(start).Milliseconds()
-			if err != nil {
-				res.Error = "连接失败: " + err.Error()
-				mu.Lock()
-				results = append(results, res)
-				mu.Unlock()
-				return
-			}
-			defer resp.Body.Close()
-			b, _ := io.ReadAll(resp.Body)
-			var o struct {
-				IP string `json:"ip"`
-			}
-			_ = json.Unmarshal(b, &o)
-			res.OK = resp.StatusCode == http.StatusOK
-			res.IP = o.IP
-			res.Status = resp.StatusCode
-			if !res.OK {
-				res.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-			}
-			mu.Lock()
-			results = append(results, res)
-			mu.Unlock()
-		}(a)
+	})
+	for i, node := range pool.Nodes {
+		for _, account := range node.Accounts {
+			results = append(results, result{AccountID: account.ID, ProxyProbe: checks[i]})
+		}
 	}
-	wg.Wait()
 	okCount := 0
 	for _, r := range results {
 		if r.OK {
@@ -834,8 +752,9 @@ func (s *Server) callbackPKCE(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jsonOut(w, map[string]any{
-		"status":  "authenticated",
-		"account": map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID},
+		"status":       "authenticated",
+		"proxyPending": acc.ProxyPending,
+		"account":      map[string]any{"id": acc.ID, "email": acc.Email, "displayName": acc.DisplayName, "status": acc.Status, "oid": acc.OID, "tid": acc.TID},
 	})
 }
 
