@@ -26,7 +26,7 @@ const SETTINGS = {
   maxToolCallsPerTurn: 8, maxToolRounds: 16, contextWindow: 128000, maxOutputTokens: 8192,
   chatTimeoutSeconds: 120, imageTimeoutSeconds: 150, logLevel: 'info', debugLogPath: '/data/debug.jsonl',
   listenAddress: ':4141', configPath: '/data/accounts.json', tokenCachePath: '/data/tokens.json', sessionCachePath: '/data/sessions.json',
-  clientId: 'example-client', authority: 'https://login.example.com', redirectUri: 'https://example.com/callback', scope: 'profile',
+  clientId: 'example-client', authority: 'https://login.example.com', redirectUri: 'https://example.com/callback', scope: 'openid profile offline_access https://example.com/calendar.read https://example.com/chat.readwrite',
 }
 const NAMES = ['林知夏','周明远','沈青禾','顾言','宋雨桐','苏星河','陈一诺','陆云舟','徐清和','何景明']
 const TIME = '2026-12-18T08:33:00Z'
@@ -34,12 +34,15 @@ const TOKEN = 'sample-only-not-a-real-key'
 const browser = await chromium.launch({ executablePath: process.env.TMPDIR + '/chromium', headless: true })
 
 async function run(name, width, height) {
-  const directory = `../screenshots/settings/${name}`
+  const directory = `../screenshots/configuration/${name}`
   mkdirSync(directory, { recursive: true })
   const context = await browser.newContext({ viewport: {width, height}, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' })
   const page = await context.newPage()
   page.setDefaultTimeout(5000)
   const calls = [], errors = []
+  const settings = { ...SETTINGS }
+  const restart_fields = Object.keys(SETTINGS).slice(7)
+  const locked = ['configPath','tokenCachePath','sessionCachePath']
   let session = { authenticated: false, must_change_password: false }
   let mode = '', completed = false, last_shot = '', count = 0
   const accounts = NAMES.map((displayName, i) => ({
@@ -106,7 +109,13 @@ async function run(name, width, height) {
     }
     if (path==='/api/admin/debug/logs') return json({records})
     if (path==='/api/admin/settings' && mode==='settings_error') return fail(503,'配置暂不可用')
-    if (path==='/api/admin/settings') return json({settings:body||SETTINGS,restartRequiredFields:Object.keys(SETTINGS).slice(7)})
+    if (path==='/api/admin/settings') {
+      if (method==='PATCH') Object.assign(settings,body)
+      const sources=Object.fromEntries(Object.entries(settings).map(([key,value])=>[key,locked.includes(key)?'locked':value!==SETTINGS[key]?'custom':key==='logLevel'?'startup':'default']))
+      const pendingRestartFields=restart_fields.filter(key=>settings[key]!==SETTINGS[key])
+      const activeSettings={...settings,...Object.fromEntries(pendingRestartFields.map(key=>[key,SETTINGS[key]]))}
+      return json({settings,defaults:SETTINGS,activeSettings,sources,restartRequiredFields:restart_fields,pendingRestartFields})
+    }
     errors.push(path);return route.abort()
   })
   await page.addInitScript(()=>{
@@ -177,7 +186,7 @@ async function run(name, width, height) {
     await navigate('设置');await page.locator('#maxToolRounds').waitFor()
     const section=title=>role('region',title)
     const save=()=>click('保存更改')
-    const changes=()=>calls.filter(c=>c.method==='PUT')
+    const changes=()=>calls.filter(c=>c.path==='/api/admin/settings'&&c.method!=='GET')
     const rounds=page.locator('#maxToolRounds')
     await page.reload();await rounds.waitFor()
     assert.ok(await button('保存更改').isDisabled() && await button('取消').isDisabled())
@@ -193,19 +202,30 @@ async function run(name, width, height) {
     await page.locator('#debugLogPath').fill('/data/example.jsonl')
     await category('运行参数');assert.equal(await rounds.inputValue(),'42')
     mode='settings_error';await save();await text('配置暂不可用');assert.equal(await rounds.inputValue(),'42')
-    mode='';await save();await text('设置已保存');assert.deepEqual(changes().at(-1).body,{...SETTINGS,maxToolRounds:42})
+    mode='';await save();await text('设置已保存');assert.equal(changes().at(-1).method,'PATCH');assert.deepEqual(changes().at(-1).body,{maxToolRounds:42});assert.deepEqual(settings,{...SETTINGS,maxToolRounds:42})
     assert.ok(await button('保存更改').isDisabled());await category('日志设置');await text('警告')
     assert.equal(await page.locator('#debugLogPath').inputValue(),'/data/example.jsonl')
     await click('取消');assert.equal(await page.locator('#debugLogPath').inputValue(),SETTINGS.debugLogPath)
     await role('combobox','日志等级').click();await role('option','调试').click();await save()
-    await page.waitForFunction(()=>document.querySelector('form button[type=button]:last-child')?.disabled===true)
-    assert.deepEqual(changes().at(-1).body,{...SETTINGS,maxToolRounds:42,logLevel:'debug'})
+    await page.waitForFunction(()=>document.querySelector('form button:not([type])')?.disabled===true)
+    assert.deepEqual(changes().at(-1).body,{logLevel:'debug'});assert.deepEqual(settings,{...SETTINGS,maxToolRounds:42,logLevel:'debug'})
     await page.getByRole('status').filter({hasText:'设置已保存'}).waitFor({state:'hidden'})
-    await shot('logging');await category('接口配置');assert.equal(await section('接口配置').getByRole('textbox').inputValue(),ORIGIN+'/v1')
-    await shot('endpoint');await click('复制');await text('接口地址已复制')
+    await shot('logging');await category('接口配置');assert.deepEqual(await section('接口配置').getByRole('textbox').evaluateAll(fields=>fields.map(field=>field.value)),['/v1','/v1/chat/completions','/v1/responses','/v1/messages','/v1/models'].map(path=>ORIGIN+path))
+    await shot('endpoint');await click('复制聊天接口');await text('接口地址已复制')
     await page.getByRole('status').filter({hasText:'接口地址已复制'}).waitFor({state:'hidden'})
-    await category('服务与存储');await shot('storage');assert.equal(await section('服务与存储').getByText('重启生效').count(),4)
-    await page.locator('#listenAddress').fill(':5000');await category('授权设置');await shot('auth');await page.locator('#scope').fill('example');await click('取消')
+    await category('服务与存储');await shot('storage');assert.equal(await section('服务与存储').getByText('重启生效').count(),1);assert.equal(await section('服务与存储').locator('input[readonly]').count(),3)
+    await page.locator('#listenAddress').fill(':70000');await save();await text('请输入监听地址和有效端口')
+    await page.locator('#listenAddress').fill(':5000');await category('授权设置');await shot('auth')
+    for(const key of ['clientId','authority','redirectUri','scope']) assert.equal(await page.locator('#'+key).inputValue(),SETTINGS[key])
+    assert.equal(await section('授权设置').getByText('系统默认').count(),4)
+    await page.locator('#authority').fill('invalid');await save();await text('请输入完整地址');await click('取消')
+    await page.locator('#scope').fill('openid profile');await page.locator('#clientId').fill('another-example');await save();await text('已保存，重启后生效')
+    assert.deepEqual(changes().at(-1).body,{clientId:'another-example',scope:'openid profile'})
+    await text('当前生效：example-client');await shot('pending')
+    await click('恢复客户端编号默认值');assert.equal(await page.locator('#clientId').inputValue(),SETTINGS.clientId)
+    await click('恢复本组默认');assert.equal(await page.locator('#scope').inputValue(),SETTINGS.scope)
+    await save();await text('设置已保存');assert.equal(await section('授权设置').getByText('等待重启').count(),0)
+    assert.deepEqual(settings,{...SETTINGS,maxToolRounds:42,logLevel:'debug'})
     await category('服务与存储');assert.equal(await page.locator('#listenAddress').inputValue(),':5000');await click('取消')
     await category('会话管理');await shot('session');await click('退出登录');await text('确认退出登录');await shot('logout');await click('取消')
     await page.goto(ORIGIN+'/debug');await text('example-00');await shot('debug');await click('POST /v1/chat/completions');await text('网关响应');await shot('debug_detail');await click('返回列表')

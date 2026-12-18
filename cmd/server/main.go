@@ -13,7 +13,7 @@ func main() {
 	if e != nil {
 		log.Fatal(e)
 	}
-	listen := "127.0.0.1:4141"
+	listen := web.DEFAULT_LISTEN
 	if v := os.Getenv("M365_LISTEN"); v != "" {
 		listen = v
 	}

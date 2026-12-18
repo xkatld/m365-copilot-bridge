@@ -1,3 +1,4 @@
+import { copy } from '@/lib/clipboard'
 import { useState } from 'react'
 import { CalendarDays, Copy, Ellipsis, Eye, Plus, Ban } from 'lucide-react'
 import { Confirm, LoadState, note } from '@/components/common'
@@ -18,24 +19,6 @@ type Selection = { action: KeyAction; item?: KeyRecord }
 const ENDPOINT = '/api/admin/keys'
 const ADDRESS = location.origin + '/v1/chat/completions'
 const TITLES = { create: '创建密钥', expiry: '修改有效期', reveal: '查看密钥', revoke: '撤销密钥' }
-
-async function copy(text: string) {
-  try {
-    await navigator.clipboard.writeText(text)
-  } catch {
-    const field = document.createElement('textarea')
-    field.value = text
-    field.style.cssText = 'position:fixed;opacity:0'
-    const parent = document.querySelector('[role=dialog]') || document.body
-    parent.append(field)
-    field.select()
-    let ok = false
-    try { ok = document.execCommand('copy') } catch { ok = false }
-    field.remove()
-    if (!ok) { note('复制失败，请手动复制'); return }
-  }
-  note('已复制到剪贴板', 'success')
-}
 
 function KeyDialog({ selection, close, reload }: { selection: Selection; close: () => void; reload: () => void }) {
   const { item, action } = selection

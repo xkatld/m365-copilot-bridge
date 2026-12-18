@@ -55,7 +55,7 @@ type debugStore struct {
 func openDebugStore() *debugStore {
 	p := strings.TrimSpace(os.Getenv("M365_DEBUG_LOG"))
 	if p == "" {
-		p = "debug-logs.jsonl"
+		p = DEFAULT_LOG_PATH
 	}
 	return &debugStore{path: p}
 }

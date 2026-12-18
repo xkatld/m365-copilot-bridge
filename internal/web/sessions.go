@@ -28,10 +28,14 @@ type sessionStore struct {
 	data   map[string]conversation
 }
 
+func default_session_path() string {
+	return filepath.Join(os.TempDir(), "m365-native-sessions.json")
+}
+
 func openSessionStore() *sessionStore {
 	path := os.Getenv("M365_SESSION_CACHE")
 	if path == "" {
-		path = filepath.Join(os.TempDir(), "m365-native-sessions.json")
+		path = default_session_path()
 	}
 	s := &sessionStore{path: path, data: map[string]conversation{}}
 	if b, err := os.ReadFile(path); err == nil {
