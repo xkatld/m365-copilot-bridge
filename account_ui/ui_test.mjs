@@ -34,7 +34,7 @@ const TOKEN = 'sample-only-not-a-real-key'
 const browser = await chromium.launch({ executablePath: process.env.TMPDIR + '/chromium', headless: true })
 
 async function run(name, width, height) {
-  const directory = `../screenshots/console/${name}`
+  const directory = `../screenshots/settings/${name}`
   mkdirSync(directory, { recursive: true })
   const context = await browser.newContext({ viewport: {width, height}, locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block' })
   const page = await context.newPage()
@@ -105,6 +105,7 @@ async function run(name, width, height) {
       return json({status:'ok'})
     }
     if (path==='/api/admin/debug/logs') return json({records})
+    if (path==='/api/admin/settings' && mode==='settings_error') return fail(503,'配置暂不可用')
     if (path==='/api/admin/settings') return json({settings:body||SETTINGS,restartRequiredFields:Object.keys(SETTINGS).slice(7)})
     errors.push(path);return route.abort()
   })
@@ -124,6 +125,11 @@ async function run(name, width, height) {
   const navigate=async name=>{
     if(width<768){await click('切换导航');await dialog.getByRole('button',{name,exact:true}).click()}
     else await page.locator('[data-slot=sidebar-inner]').getByRole('button',{name,exact:true}).click()
+  }
+  const category=async title=>{
+    if(width<768){await role('combobox','设置分类').click();await role('option',title).click()}
+    else await role('navigation','设置分类').getByRole('button',{name:title,exact:true}).click()
+    await role('region',title).waitFor()
   }
   const shot=async (key,fullPage=false)=>{
     last_shot=key
@@ -146,6 +152,12 @@ async function run(name, width, height) {
     await page.locator('[name=repeat]').fill('demo-new-0001');await click('修改密码并重新登录');await text('密码已修改，请重新登录')
     assert.deepEqual(latest('/api/admin/change-password').body,{current_password:'demo-test-only',new_password:'demo-new-0001'})
     mode='';await page.locator('[name=current]').fill('demo-new-0001');await click('登录');await first();await shot('accounts')
+    assert.equal(await role('button','添加账号').count(),1)
+    if(width<768){
+      await click('切换导航');await dialog.waitFor()
+      assert.equal(await dialog.getByRole('button',{name:'添加账号'}).count(),0)
+      await shot('navigation');await page.keyboard.press('Escape');await dialog.waitFor({state:'hidden'})
+    }
     if(width<768)assert.ok(await page.locator('[data-slot=table-container]').evaluate(el=>{el.scrollLeft=100;const valid=el.scrollLeft>0&&scrollX===0;el.scrollLeft=0;return valid}))
     await page.locator('main').getByRole('button',{name:'添加账号'}).click();await dialog.waitFor();await shot('add')
     await dialog.getByRole('button',{name:'添加账号'}).click();await text('请粘贴回调地址或授权码');await dialog.locator('input').fill('code=demo&state=local');await dialog.getByRole('button',{name:'添加账号'}).click();await dialog.waitFor({state:'hidden'});assert.equal(latest('/api/auth/callback').query,'?code=demo&state=local')
@@ -162,13 +174,44 @@ async function run(name, width, height) {
     await menu('密钥操作','修改有效期');await page.getByLabel('自定义天数').check();await page.getByLabel('天数',{exact:true}).fill('30');await shot('expiry');await click('保存');await text('有效期已更新');assert.deepEqual(calls.find(c=>c.method==='PATCH').body,{id:'example-0',days:30})
     await menu('密钥操作','撤销密钥');await text('确认撤销密钥');await shot('revoke');await click('确认撤销密钥');await text('密钥已撤销');assert.equal(calls.find(c=>c.method==='DELETE').query,'?id=example-0')
     await navigate('运行日志');await text('8 / 8 条记录');await shot('logs');await role('combobox','日志等级').click();await role('option','警告').click();await text('1 / 8 条记录');await click('刷新日志');await click('POST /v1/messages');await text('网关响应');await shot('detail');await click('返回列表')
-    await navigate('设置');await text('运行参数');await shot('settings',true);await page.locator('#maxToolRounds').fill('513');await click('保存设置');assert.equal(calls.filter(c=>c.method==='PUT').length,0)
-    await page.locator('#maxToolRounds').fill('42');await click('保存设置');await text('设置已保存');assert.deepEqual(calls.find(c=>c.method==='PUT').body,{...SETTINGS,maxToolRounds:42})
-    await page.reload();await text('运行参数');await click('退出登录');await text('确认退出登录');await shot('logout');await click('取消')
+    await navigate('设置');await page.locator('#maxToolRounds').waitFor()
+    const section=title=>role('region',title)
+    const save=()=>click('保存更改')
+    const changes=()=>calls.filter(c=>c.method==='PUT')
+    const rounds=page.locator('#maxToolRounds')
+    await page.reload();await rounds.waitFor()
+    assert.ok(await button('保存更改').isDisabled() && await button('取消').isDisabled())
+    assert.equal(await role('button','退出登录').count(),0)
+    const measures=await page.evaluate(()=>[innerWidth,document.documentElement.scrollWidth,document.documentElement.scrollHeight,document.querySelector('form').getBoundingClientRect().width])
+    console.log('设置页宽度、内容宽度、页面高度与表单宽度',measures)
+    assert.ok(measures[2]<=height && measures[3]<=576)
+    await shot('settings',true)
+    await rounds.fill('513');await save();await text('请输入 1 至 512 之间的整数');assert.equal(changes().length,0)
+    await rounds.fill('42');await page.locator('#maxOutputTokens').fill('128000');await save();await text('最大输出必须小于上下文窗口');assert.equal(changes().length,0)
+    await page.locator('#maxOutputTokens').fill('8192');await category('日志设置')
+    await role('combobox','日志等级').click();await role('option','警告').click()
+    await page.locator('#debugLogPath').fill('/data/example.jsonl')
+    await category('运行参数');assert.equal(await rounds.inputValue(),'42')
+    mode='settings_error';await save();await text('配置暂不可用');assert.equal(await rounds.inputValue(),'42')
+    mode='';await save();await text('设置已保存');assert.deepEqual(changes().at(-1).body,{...SETTINGS,maxToolRounds:42})
+    assert.ok(await button('保存更改').isDisabled());await category('日志设置');await text('警告')
+    assert.equal(await page.locator('#debugLogPath').inputValue(),'/data/example.jsonl')
+    await click('取消');assert.equal(await page.locator('#debugLogPath').inputValue(),SETTINGS.debugLogPath)
+    await role('combobox','日志等级').click();await role('option','调试').click();await save()
+    await page.waitForFunction(()=>document.querySelector('form button[type=button]:last-child')?.disabled===true)
+    assert.deepEqual(changes().at(-1).body,{...SETTINGS,maxToolRounds:42,logLevel:'debug'})
+    await page.getByRole('status').filter({hasText:'设置已保存'}).waitFor({state:'hidden'})
+    await shot('logging');await category('接口配置');assert.equal(await section('接口配置').getByRole('textbox').inputValue(),ORIGIN+'/v1')
+    await shot('endpoint');await click('复制');await text('接口地址已复制')
+    await page.getByRole('status').filter({hasText:'接口地址已复制'}).waitFor({state:'hidden'})
+    await category('服务与存储');await shot('storage');assert.equal(await section('服务与存储').getByText('重启生效').count(),4)
+    await page.locator('#listenAddress').fill(':5000');await category('授权设置');await shot('auth');await page.locator('#scope').fill('example');await click('取消')
+    await category('服务与存储');assert.equal(await page.locator('#listenAddress').inputValue(),':5000');await click('取消')
+    await category('会话管理');await shot('session');await click('退出登录');await text('确认退出登录');await shot('logout');await click('取消')
     await page.goto(ORIGIN+'/debug');await text('example-00');await shot('debug');await click('POST /v1/chat/completions');await text('网关响应');await shot('debug_detail');await click('返回列表')
     await page.goto(ORIGIN+'/gateway');await text('等待回调');await shot('gateway');await page.locator('#callback').fill('demo-code');await click('提交授权');await text('授权已完成');await shot('gateway_result');await click('重置会话');await text('等待回调');assert.deepEqual(latest('/api/exchange').body,{callback:'demo-code'})
     await page.goto(ORIGIN+'/success');await text('授权已完成');await shot('callback')
-    await page.goto(ORIGIN);await text('运行参数');await click('退出登录');await click('确认退出登录');await text('管理员登录');assert.ok(!session.authenticated)
+    mode='settings_error';await page.goto(ORIGIN);await text('配置暂不可用');await category('会话管理');mode='';await click('退出登录');await click('确认退出登录');await text('管理员登录');assert.ok(!session.authenticated)
     session.authenticated=true;await page.goto(ORIGIN);await text('运行参数');await navigate('账号池');await first();mode='expired';await click('刷新');await text('管理员登录')
     assert.deepEqual(errors,[]);console.log(name,'通过',count,'张截图')
   } catch (error) {
