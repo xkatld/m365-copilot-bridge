@@ -12,3 +12,5 @@ m365-native.next
 m365-native.service
 m365-native.rollback*
 runtime.pid
+account_ui/node_modules/
+screenshots/

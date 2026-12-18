@@ -1,0 +1,52 @@
+@layer legacy, theme, base, components, utilities;
+@import 'tailwindcss' source(none);
+@custom-variant dark (&:where(.dark, .dark *));
+@theme {
+  --color-background: #fff;
+  --color-foreground: #18181b;
+  --color-primary: #18181b;
+  --color-primary-foreground: #fff;
+  --color-secondary: #f4f4f5;
+  --color-secondary-foreground: #27272a;
+  --color-popover: #fff;
+  --color-popover-foreground: #18181b;
+  --color-muted: #f4f4f5;
+  --color-muted-foreground: #686870;
+  --color-accent: #f4f4f5;
+  --color-accent-foreground: #18181b;
+  --color-destructive: #be123c;
+  --color-ring: #a1a1aa;
+  --color-border: #e4e4e7;
+  --color-input: #e0e0e4;
+  --color-sidebar: #fafafa;
+  --color-sidebar-foreground: #3f3f46;
+  --color-sidebar-accent: #ebebee;
+  --color-sidebar-accent-foreground: #18181b;
+  --color-sidebar-border: #e4e4e7;
+  --color-sidebar-ring: #a1a1aa;
+}
+@layer base {
+  * { border-color: var(--color-border) }
+  body { background: white; color: var(--color-foreground); font: 14px/1.5 var(--font) }
+  button:not(:disabled), [role=menuitem] { cursor: pointer }
+  button, input { font: inherit }
+  button:focus-visible, input:focus-visible { outline: none }
+  thead th, tbody td { color:inherit; padding: 0; border: none; background: transparent; letter-spacing: normal; text-transform: none; font-size: inherit }
+  tbody tr:hover { background: transparent }
+  tbody tr:last-child td { border: none }
+  ::selection { background: #e4e4e7 }
+}
+#app > .sidebar, #app > .main { display:none }
+#page-pool { width:100%; min-width:0 }
+#notice { max-width:calc(100% - 32px); overflow-wrap:anywhere; box-shadow:0 2px 8px #0001 }
+[data-slot=table-cell], [data-slot=table-head] { padding-inline:16px }
+[data-slot=table-cell] { height:60px }
+[data-slot=table-head] { font-size:13px; color:var(--color-muted-foreground); background:#fafafa }
+[data-slot=table-container] { scrollbar-width:thin }
+[data-slot=table-row] > :is(:nth-child(5),:nth-child(6),:last-child) { text-align:right }
+[data-slot=table-row] > :last-child { position:sticky; right:0; background:white; width:60px }
+[data-slot=table-row]:hover > td:last-child { background:#fafafa }
+[data-slot=table-row] > th:last-child { background:#fafafa }
+@media (max-width:767px) {
+  [data-slot=table-row] > :last-child { padding-inline:8px; border-left:1px solid var(--color-border) }
+}

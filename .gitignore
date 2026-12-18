@@ -32,3 +32,5 @@ __pycache__/
 /secrets/
 .runtime-backups/
 runtime.pid
+/account_ui/node_modules/
+/screenshots/
