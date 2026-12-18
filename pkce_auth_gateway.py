@@ -35,6 +35,7 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Optional
@@ -289,142 +290,104 @@ def complete_with_callback(callback: str, expect_state: Optional[str] = None) ->
     return account
 
 
-HTML_PAGE = """<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>M365 Copilot PKCE Auth Gateway</title>
-  <style>
-    :root { color-scheme: dark; font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif; }
-    body { margin: 0; background: #0b1220; color: #e8eefc; }
-    .wrap { max-width: 920px; margin: 32px auto; padding: 0 16px; }
-    .card { background: #121a2b; border: 1px solid #243251; border-radius: 16px; padding: 20px; margin-bottom: 16px; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
-    h1 { font-size: 22px; margin: 0 0 8px; }
-    h2 { font-size: 16px; margin: 0 0 12px; color: #9fb4d9; }
-    p, li { line-height: 1.55; color: #c7d4ee; }
-    code, textarea, input { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    a.btn, button {
-      display: inline-block; background: #3b82f6; color: white; border: 0; border-radius: 10px;
-      padding: 10px 14px; text-decoration: none; cursor: pointer; font-weight: 600;
-    }
-    button.secondary { background: #334155; }
-    button.danger { background: #b91c1c; }
-    textarea {
-      width: 100%; min-height: 110px; box-sizing: border-box; border-radius: 12px;
-      border: 1px solid #334155; background: #0b1220; color: #e8eefc; padding: 12px; resize: vertical;
-    }
-    .row { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
-    .ok { color: #4ade80; }
-    .err { color: #f87171; }
-    .muted { color: #8aa0c6; font-size: 13px; }
-    .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 10px; }
-    .kv div:nth-child(odd) { color: #8aa0c6; }
-    pre {
-      white-space: pre-wrap; word-break: break-all; background: #0b1220; border: 1px solid #243251;
-      border-radius: 12px; padding: 12px; max-height: 220px; overflow: auto;
-    }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <div class="card">
-      <h1>M365 Copilot 浏览器授权网关</h1>
-      <p>非设备码。使用 Office Copilot 官方 client：<code>c0ab8ce9-e9a0-42e7-b064-33d422df41f1</code></p>
-      <p class="muted">登录后浏览器会跳到 <code>oauth2/nativeclient?code=...</code>。请立刻复制完整地址粘贴到下方（有时会再跳到 wrongplace）。</p>
-      <div class="row">
-        <a class="btn" id="loginBtn" href="#" target="_blank" rel="noreferrer">1. 打开 Microsoft 登录</a>
-        <button class="secondary" onclick="refreshStatus()">刷新状态</button>
-        <button class="danger" onclick="resetSession()">重置会话</button>
-      </div>
-    </div>
+GATEWAY_HEAD = """<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>Copilot Bridge</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{background:#fafafa;color:#18181b;font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{width:min(100% - 32px,720px);margin:clamp(20px,8vh,80px) auto;border:1px solid #e4e4e7;border-radius:8px;background:white;padding:clamp(20px,4vw,32px);display:grid;gap:24px;grid-template-columns:minmax(0,1fr)}
+header,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{font-weight:600;font-size:16px;gap:12px}
+svg{background:#18181b;color:white;border-radius:8px;padding:7px}
+h1{font-size:24px;letter-spacing:-.025em}h2{font-size:16px}
+form,section{display:grid;gap:12px;min-width:0;border-top:1px solid #e4e4e7;padding-top:20px}
+button,a,textarea{border:1px solid #e0e0e4;border-radius:6px;background:white;font:inherit;color:inherit}
+button,a{display:inline-flex;align-items:center;justify-content:center;min-height:36px;padding:6px 12px;cursor:pointer;text-decoration:none;font-weight:500}
+button:hover,a:hover{background:#f4f4f5}.primary{color:white;background:#18181b;border-color:#18181b}.primary:hover{background:#333}
+a:not([href]),button:disabled{opacity:.5;pointer-events:none}textarea{width:100%;padding:10px 12px;resize:vertical;min-height:100px}
+:focus-visible{outline:2px solid #a1a1aa;outline-offset:2px}
+dl{display:grid;gap:12px 16px;grid-template-columns:auto minmax(0,1fr)}dt{color:#686870}dd,p{overflow-wrap:anywhere}dd{max-height:120px;overflow:auto}
+.ok{color:#047857}.error{color:#be123c}p:empty{display:none}label{font-weight:500}
+@media(max-width:480px){.row>*{flex:auto}dl{grid-template-columns:minmax(0,1fr);gap:4px}dd{margin-bottom:8px}}
+</style></head><body><main><header><svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 9v12"/></svg>Copilot Bridge</header>"""
 
-    <div class="card">
-      <h2>2. 粘贴回调地址 / 授权码</h2>
-      <textarea id="callback" placeholder="https://login.microsoftonline.com/common/oauth2/nativeclient?code=...&state=...&#10;或者只贴 code= 后面的授权码"></textarea>
-      <div class="row">
-        <button onclick="submitCallback()">提交并换 token</button>
-      </div>
-      <p id="msg" class="muted"></p>
-    </div>
+HTML_PAGE = GATEWAY_HEAD + """
+<h1>浏览器授权</h1>
+<div class="row"><a id="login" target="_blank" rel="noreferrer" class="primary">打开微软登录</a><button id="refresh">刷新状态</button><button id="reset" class="error">重置会话</button></div>
+<form id="exchange">
+<label for="callback">回调地址或授权码</label>
+<textarea id="callback" placeholder="粘贴登录后的回调地址或授权码" required></textarea>
+<div class="row"><button class="primary" id="submit">提交授权</button></div>
+<p id="message" role="status"></p>
+</form>
+<section><h2 id="status" aria-live="polite">加载中…</h2><dl id="details"></dl></section></main>
+<script>
+const get = id => document.getElementById(id)
+let loading = false
+async function request(path, body) {
+  const response = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {})
+  const data = await response.json()
+  if (!response.ok) throw Error(data.error || '请求失败')
+  return data
+}
+function render(data) {
+  const result = data.result_summary || {}
+  const fields = data.completed ? {'邮箱':result.email,'应用编号':result.appid,'受众':result.aud,'到期时间':result.expires_at,'令牌文件':result.token_file}
+    : {'客户端编号':data.client_id,'回调地址':data.redirect_uri,'授权状态码':data.state,'登录地址':data.auth_url}
+  const status = get('status')
+  status.textContent = data.completed ? '授权已完成' : data.error || '等待回调'
+  status.className = data.completed ? 'ok' : data.error ? 'error' : ''
+  if (data.auth_url && new URL(data.auth_url, location.href).protocol === 'https:') get('login').href = data.auth_url
+  else get('login').removeAttribute('href')
+  get('details').replaceChildren(...Object.entries(fields).flatMap(([key,value]) => {
+    const label = document.createElement('dt')
+    const text = document.createElement('dd')
+    label.textContent = key
+    text.textContent = value || '—'
+    return [label,text]
+  }))
+}
+async function update(action) {
+  if (loading) return
+  loading = true
+  const feedback = get('message')
+  const buttons = document.querySelectorAll('button')
+  buttons.forEach(button => button.disabled = true)
+  try {
+    if (action === 'submit') {
+      const callback = get('callback').value.trim()
+      if (!callback) throw Error('请输入回调地址或授权码')
+      await request('/api/exchange', {callback})
+      get('callback').value = ''
+    }
+    if (action === 'reset') {
+      await request('/api/reset', {})
+      get('callback').value = ''
+    }
+    if (action) feedback.textContent = ''
+    render(await request('/api/status'))
+  } catch (error) {
+    const target = action ? feedback : get('status')
+    target.className = 'error'
+    target.textContent = error.message
+  } finally {
+    loading = false
+    buttons.forEach(button => button.disabled = false)
+  }
+}
+get('exchange').onsubmit = event => { event.preventDefault(); update('submit') }
+get('refresh').onclick = () => update('refresh')
+get('reset').onclick = () => update('reset')
+update()
+setInterval(update,3000)
+</script></body></html>"""
 
-    <div class="card">
-      <h2>当前状态</h2>
-      <div id="status" class="muted">loading...</div>
-    </div>
 
-    <div class="card">
-      <h2>说明</h2>
-      <ol>
-        <li>点“打开 Microsoft 登录”，用有 Copilot 权限的账号登录。</li>
-        <li>登录完成后，地址栏出现 <code>.../oauth2/nativeclient?code=...</code> 时立刻复制整段 URL。</li>
-        <li>粘贴到上面提交。网关会用 PKCE verifier 换 access/refresh token 并落盘。</li>
-        <li>也可用 API：<code>POST /api/exchange</code>，body: <code>{"callback":"..."}</code></li>
-      </ol>
-    </div>
-  </div>
-  <script>
-    async function refreshStatus() {
-      const res = await fetch('/api/status');
-      const data = await res.json();
-      document.getElementById('loginBtn').href = data.auth_url;
-      const box = document.getElementById('status');
-      if (data.completed) {
-        const s = data.result_summary;
-        box.innerHTML = `<div class="ok">✅ 已完成</div>
-          <div class="kv" style="margin-top:10px">
-            <div>email</div><div>${s.email || ''}</div>
-            <div>appid</div><div>${s.appid || ''}</div>
-            <div>aud</div><div>${s.aud || ''}</div>
-            <div>expires</div><div>${s.expires_at || ''}</div>
-            <div>token file</div><div><code>${s.token_file || ''}</code></div>
-          </div>`;
-      } else if (data.error) {
-        box.innerHTML = `<div class="err">❌ ${data.error}</div><pre>${data.auth_url}</pre>`;
-      } else {
-        box.innerHTML = `<div>等待回调...</div>
-          <div class="kv" style="margin-top:10px">
-            <div>client</div><div><code>${data.client_id}</code></div>
-            <div>redirect</div><div><code>${data.redirect_uri}</code></div>
-            <div>state</div><div><code>${data.state}</code></div>
-          </div>
-          <p class="muted">登录 URL：</p>
-          <pre>${data.auth_url}</pre>`;
-      }
-    }
-    async function submitCallback() {
-      const callback = document.getElementById('callback').value.trim();
-      const msg = document.getElementById('msg');
-      msg.textContent = '提交中...';
-      msg.className = 'muted';
-      try {
-        const res = await fetch('/api/exchange', {
-          method: 'POST',
-          headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({callback})
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || JSON.stringify(data));
-        msg.textContent = '成功：' + (data.email || '') + ' / appid=' + (data.appid || '');
-        msg.className = 'ok';
-        await refreshStatus();
-      } catch (e) {
-        msg.textContent = '失败：' + e.message;
-        msg.className = 'err';
-      }
-    }
-    async function resetSession() {
-      await fetch('/api/reset', {method: 'POST'});
-      document.getElementById('callback').value = '';
-      document.getElementById('msg').textContent = '已重置';
-      await refreshStatus();
-    }
-    refreshStatus();
-    setInterval(refreshStatus, 3000);
-  </script>
-</body>
-</html>
-"""
+def success_page(account, token_file):
+    fields = {"邮箱": account.get("email"), "应用编号": account.get("appid"), "受众": account.get("aud"), "令牌文件": token_file}
+    rows = "".join(f"<dt>{key}</dt><dd>{escape(str(value or '—'))}</dd>" for key, value in fields.items())
+    return GATEWAY_HEAD + f'<h1>授权已完成</h1><dl>{rows}</dl></main></body></html>'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -471,14 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                 callback = REDIRECT_URI + "?" + parsed.query
             try:
                 account = complete_with_callback(callback)
-                html = f"""<!doctype html><meta charset=utf-8>
-                <title>OK</title><body style='font-family:sans-serif;background:#0b1220;color:#e8eefc;padding:24px'>
-                <h1>✅ Auth complete</h1>
-                <p>{account.get('email')}</p>
-                <p>appid={account.get('appid')}</p>
-                <p>aud={account.get('aud')}</p>
-                <p>saved: {TOKEN_FILE}</p>
-                </body>"""
+                html = success_page(account, TOKEN_FILE)
                 self._send(200, html.encode("utf-8"), "text/html; charset=utf-8")
             except Exception as e:
                 self._send(400, f"callback failed: {e}".encode("utf-8"), "text/plain; charset=utf-8")

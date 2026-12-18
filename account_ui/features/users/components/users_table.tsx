@@ -12,7 +12,7 @@ export function UsersTable({ data, empty }: { data: User[]; empty: string }) {
 
   return (
     <div className='overflow-hidden rounded-md border'>
-      <Table aria-label='账号列表'>
+      <Table className='action_table account_table' aria-label='账号列表'>
         <TableHeader>
           {table.getHeaderGroups().map((headerGroup) => (
             <TableRow key={headerGroup.id} className='account_row'>

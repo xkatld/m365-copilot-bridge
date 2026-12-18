@@ -1,15 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { type AccountList, type Action, type Probe, type User, post, test_proxy } from '@/lib/accounts'
+import { type AccountList, type Action, type Probe, type User, test_proxy } from '@/lib/accounts'
 
-const CONFIRM = {
-  refresh: '立即刷新这个账号的令牌？',
-  delete: '确定删除这个账号？此操作不可撤销。',
-  reset: '确定重置所有账号的请求数与 Token 统计？此操作不可撤销。',
-}
+import { api, post } from '@/lib/http'
+import { note } from '@/components/common'
+
+type Operation = Action | 'batch' | 'reset'
+const TITLES = { refresh: '刷新令牌', delete: '删除账号', reset: '重置统计' }
 
 export function use_accounts() {
   const [data, set_data] = useState<AccountList>()
-  const [health, set_health] = useState('检查中')
+  const [confirmation, set_confirmation] = useState<{ title: string; detail: string; accept: () => void }>()
   const [error, set_error] = useState('')
   const [updated, set_updated] = useState('')
   const [pending, set_pending] = useState('')
@@ -32,16 +32,10 @@ export function use_accounts() {
       set_updated(new Date().toLocaleTimeString('zh-CN', { hour12: false }))
       set_probes(new Map())
       set_summary('')
-      set_health('检查中')
-      api('/api/health', { signal }).then(
-        () => { if (!signal.aborted) set_health('正常') },
-        () => { if (!signal.aborted) set_health('待验证') },
-      )
     } catch (err) {
       if (signal.aborted) return
       set_data(undefined)
       set_updated('')
-      set_health('待验证')
       set_error((err as Error).message)
     } finally {
       if (!signal.aborted) set_pending('')
@@ -63,9 +57,16 @@ export function use_accounts() {
     set_summary(results.length ? `检测 ${results.length} 个代理 · 成功 ${passed} · 失败 ${results.length - passed}` : '暂无已配置的代理')
   }
 
-  async function run(action: Action | 'batch' | 'reset', user?: User) {
+  function run(action: Operation, user?: User) {
     if (pending) return
-    if (action !== 'batch' && action !== 'test' && !confirm(CONFIRM[action])) return
+    if (action === 'batch' || action === 'test') return execute(action, user)
+    const name = user?.email || user?.displayName || user?.id
+    const detail = action === 'reset' ? '所有账号的请求数和用量统计将清零，无法恢复。'
+      : action === 'delete' ? `删除 ${name} 后无法恢复。` : `立即刷新 ${name} 的令牌？`
+    set_confirmation({ title: TITLES[action], detail, accept: () => execute(action, user) })
+  }
+
+  async function execute(action: Operation, user?: User) {
     set_pending(action)
     try {
       if (action === 'batch') return await batch()
@@ -90,5 +91,5 @@ export function use_accounts() {
     }
   }
 
-  return { data, error, pending, updated, health, probes, summary, load, run }
+  return { data, error, pending, updated, confirmation, dismiss: () => set_confirmation(undefined), probes, summary, load, run }
 }

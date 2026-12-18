@@ -1,3 +1,5 @@
+import { post } from './http'
+
 export type User = {
   id: string
   email: string
@@ -26,17 +28,6 @@ export type Probe = {
 }
 
 export type Action = 'test' | 'refresh' | 'delete'
-
-declare global {
-  function api<T>(path: string, options?: RequestInit): Promise<T>
-  function note(message: string, kind?: string): void
-  function showPage(page: string): void
-  const ACCOUNT_CSS: string
-}
-
-export function post<T>(path: string, data?: object) {
-  return api<T>(path, { method: 'POST', body: JSON.stringify(data) })
-}
 
 export function test_proxy(proxy: string) {
   return post<Probe>('/api/admin/test-proxy', { proxy: proxy.trim() })

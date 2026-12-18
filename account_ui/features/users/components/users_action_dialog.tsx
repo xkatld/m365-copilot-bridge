@@ -1,5 +1,7 @@
+import { api, post } from '@/lib/http'
+import { note } from '@/components/common'
 import { useState } from 'react'
-import { type User, post, result_text, test_proxy } from '@/lib/accounts'
+import { type User, result_text, test_proxy } from '@/lib/accounts'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,

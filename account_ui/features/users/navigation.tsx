@@ -1,4 +1,5 @@
-import { KeyRound, Logs, Settings, UserPlus, Users, PanelsTopLeft } from 'lucide-react'
+import { Brand } from '@/components/common'
+import { KeyRound, Logs, Settings, UserPlus, Users } from 'lucide-react'
 import {
   Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupLabel,
   SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar,
@@ -14,22 +15,21 @@ const GROUPS = [
   { title: '系统', items: [{ page: 'settings', label: '设置', icon: Settings }] },
 ]
 
-export function Navigation({ health }: { health: string }) {
+export function Navigation({ health, active, navigate }: { health: string; active: string; navigate: (page: string) => void }) {
   const { setOpenMobile } = useSidebar()
   return (
     <Sidebar>
       <SidebarHeader className='flex-row items-center gap-3 px-5 py-6'>
-        <span className='grid size-8 place-items-center rounded-lg bg-primary text-white'><PanelsTopLeft size={18} /></span>
-        <strong className='text-base font-semibold tracking-tight text-foreground'>Copilot Bridge</strong>
+        <Brand />
       </SidebarHeader>
       <SidebarContent>
         {GROUPS.map(group => <SidebarGroup key={group.title} className='px-3'>
           <SidebarGroupLabel>{group.title}</SidebarGroupLabel>
           <SidebarMenu>
             {group.items.map(({ page, label, icon: Icon }) => <SidebarMenuItem key={page}>
-              <SidebarMenuButton className='h-9 gap-3 px-3' isActive={page === 'pool'} onClick={() => {
+              <SidebarMenuButton className='h-9 gap-3 px-3' isActive={page === active} onClick={() => {
                 setOpenMobile(false)
-                showPage(page)
+                navigate(page)
               }}><Icon />{label}</SidebarMenuButton>
             </SidebarMenuItem>)}
           </SidebarMenu>
